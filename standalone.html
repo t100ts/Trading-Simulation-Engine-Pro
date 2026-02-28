@@ -1,0 +1,379 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <meta name="theme-color" content="#0a0a0a">
+    <title>Simulador Trading Pro v2.2</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+    <script src="https://unpkg.com/lucide@latest"></script>
+    <script type="importmap">
+      {
+        "imports": {
+          "@google/genai": "https://esm.run/@google/genai"
+        }
+      }
+    </script>
+    <style>
+        @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;900&family=JetBrains+Mono:wght@400;700&display=swap');
+        body { font-family: 'Inter', sans-serif; background-color: #0a0a0a; color: #f5f5f5; margin: 0; }
+        .font-mono { font-family: 'JetBrains Mono', monospace; }
+        input[type="range"]::-webkit-slider-thumb {
+            -webkit-appearance: none; appearance: none; width: 22px; height: 22px;
+            background: #3b82f6; cursor: pointer; border-radius: 50%; border: 2px solid white;
+        }
+    </style>
+</head>
+<body>
+    <div id="root"></div>
+    <script type="module" data-type="babel">
+        import { GoogleGenAI } from "@google/genai";
+        const { useState, useEffect, useRef } = React;
+
+        const Icon = ({ name, size = 20, className = "" }) => {
+            const iconRef = useRef(null);
+            useEffect(() => {
+                if (iconRef.current) {
+                    lucide.createIcons({
+                        attrs: { stroke: 'currentColor', 'stroke-width': 2, width: size, height: size },
+                        nameAttr: 'data-lucide'
+                    });
+                }
+            }, [name, size]);
+            return <i data-lucide={name} className={className} ref={iconRef}></i>;
+        };
+
+        const TAKER_FEE = 0.0004;
+
+        function App() {
+            const [accounts, setAccounts] = useState(() => {
+                const saved = localStorage.getItem('trading_accounts_v2');
+                if (saved) return JSON.parse(saved);
+                return [
+                    { id: 0, name: 'Principal', balance: 5000, positions: [], history: [] },
+                    { id: 1, name: 'Estrategia A', balance: 5000, positions: [], history: [] },
+                    { id: 2, name: 'Estrategia B', balance: 5000, positions: [], history: [] }
+                ];
+            });
+            const [activeId, setActiveId] = useState(0);
+            const [geminiKey, setGeminiKey] = useState(() => localStorage.getItem('gemini_api_key') || '');
+            const [showSettings, setShowSettings] = useState(false);
+            const [isAnalyzing, setIsAnalyzing] = useState(false);
+
+            const [symbol, setSymbol] = useState('BTCUSDT');
+            const [side, setSide] = useState('long');
+            const [entry, setEntry] = useState(0);
+            const [sl, setSl] = useState(0);
+            const [tp1, setTp1] = useState(0);
+            const [tp2, setTp2] = useState(0);
+            const [tp3, setTp3] = useState(0);
+            const [leverage, setLeverage] = useState(5);
+            const [percent, setPercent] = useState(30);
+            
+            const [prices, setPrices] = useState({});
+            const [marketPrice, setMarketPrice] = useState(null);
+            const [isEditing, setIsEditing] = useState(false);
+            const [editVal, setEditVal] = useState('');
+            const [showHistory, setShowHistory] = useState(false);
+
+            const activeAccount = accounts[activeId];
+
+            useEffect(() => {
+                localStorage.setItem('trading_accounts_v2', JSON.stringify(accounts));
+            }, [accounts]);
+
+            useEffect(() => {
+                localStorage.setItem('gemini_api_key', geminiKey);
+            }, [geminiKey]);
+
+            useEffect(() => {
+                const fetchPrices = async () => {
+                    const allPositions = accounts.flatMap(a => a.positions);
+                    const syms = Array.from(new Set([...allPositions.map(p => p.symbol), symbol.toUpperCase()]));
+                    const newPrices = {};
+                    await Promise.all(syms.map(async (s) => {
+                        try {
+                            const res = await fetch(`https://fapi.binance.com/fapi/v1/ticker/price?symbol=${s}`);
+                            const data = await res.json();
+                            if (data.price) {
+                                const p = parseFloat(data.price);
+                                newPrices[s] = p;
+                                if (s === symbol.toUpperCase()) setMarketPrice(p);
+                            }
+                        } catch (e) {}
+                    }));
+                    setPrices(prev => ({...prev, ...newPrices}));
+                    
+                    setAccounts(prev => prev.map(acc => {
+                        if (acc.positions.length === 0) return acc;
+                        let updatedBalance = acc.balance;
+                        let updatedHistory = [...acc.history];
+                        let nextPositions = [];
+                        let hasChanges = false;
+
+                        for (const p of acc.positions) {
+                            const currentPrice = newPrices[p.symbol];
+                            if (!currentPrice) { nextPositions.push(p); continue; }
+                            let activePos = { ...p };
+                            let isClosed = false;
+
+                            const closeFull = (exitPrice) => {
+                                const pnl = activePos.side === 'long' ? activePos.size * (exitPrice - activePos.entry) : activePos.size * (activePos.entry - exitPrice);
+                                const fee = (activePos.size * exitPrice) * TAKER_FEE;
+                                updatedBalance += (pnl - fee);
+                                updatedHistory.unshift({ ...activePos, pnl: pnl - fee, closed_at: new Date() });
+                                isClosed = true;
+                                hasChanges = true;
+                            };
+
+                            const closePartial = (pct, exitPrice) => {
+                                const closeSize = activePos.size * pct;
+                                const pnl = activePos.side === 'long' ? closeSize * (exitPrice - activePos.entry) : closeSize * (activePos.entry - exitPrice);
+                                const fee = (closeSize * exitPrice) * TAKER_FEE;
+                                updatedBalance += (pnl - fee);
+                                activePos.size -= closeSize;
+                                activePos.initial_margin -= (activePos.initial_margin * pct);
+                                hasChanges = true;
+                            };
+
+                            if (activePos.side === 'long') {
+                                if (currentPrice <= activePos.sl) closeFull(activePos.sl);
+                                else if (currentPrice >= activePos.tp1 && !activePos.tp1_hit) { closePartial(0.4, activePos.tp1); activePos.sl = activePos.entry; activePos.tp1_hit = true; }
+                                else if (currentPrice >= activePos.tp2 && !activePos.tp2_hit) { closePartial(0.3, activePos.tp2); activePos.tp2_hit = true; }
+                                else if (currentPrice >= activePos.tp3) closeFull(activePos.tp3);
+                            } else {
+                                if (currentPrice >= activePos.sl) closeFull(activePos.sl);
+                                else if (currentPrice <= activePos.tp1 && !activePos.tp1_hit) { closePartial(0.4, activePos.tp1); activePos.sl = activePos.entry; activePos.tp1_hit = true; }
+                                else if (currentPrice <= activePos.tp2 && !activePos.tp2_hit) { closePartial(0.3, activePos.tp2); activePos.tp2_hit = true; }
+                                else if (currentPrice <= activePos.tp3) closeFull(activePos.tp3);
+                            }
+                            if (!isClosed) nextPositions.push(activePos);
+                        }
+                        return hasChanges ? { ...acc, balance: updatedBalance, positions: nextPositions, history: updatedHistory } : acc;
+                    }));
+                    setTimeout(fetchPrices, 2000);
+                };
+                fetchPrices();
+            }, [symbol]);
+
+            const handleOpen = (e) => {
+                e.preventDefault();
+                const margin = activeAccount.balance * (percent / 100);
+                const size = (margin * leverage) / entry;
+                const fee = (size * entry) * TAKER_FEE;
+                const usedMargin = activeAccount.positions.reduce((a,b)=>a+b.initial_margin,0);
+                if (margin + fee > (activeAccount.balance - usedMargin)) return alert('Saldo insuficiente');
+                const newPos = { id: Date.now(), symbol: symbol.toUpperCase(), side, entry, sl, tp1, tp2, tp3, leverage, size, initial_margin: margin, tp1_hit: false, tp2_hit: false };
+                setAccounts(prev => prev.map(acc => acc.id === activeId ? { ...acc, balance: acc.balance - fee, positions: [...acc.positions, newPos] } : acc));
+            };
+
+            const handleImageUpload = async (e) => {
+                const file = e.target.files[0];
+                if (!file || !geminiKey) return alert('Configura tu API Key primero.');
+                setIsAnalyzing(true);
+                try {
+                    const reader = new FileReader();
+                    reader.onload = async () => {
+                        const base64Data = reader.result.split(',')[1];
+                        const genAI = new GoogleGenAI(geminiKey);
+                        const model = genAI.getGenerativeModel({ model: "gemini-1.5-flash" });
+                        const result = await model.generateContent(["Analiza esta imagen de trading y extrae symbol, side, entry, sl, tp1, tp2, tp3 en JSON. Responde SOLO JSON.", { inlineData: { data: base64Data, mimeType: file.type } }]);
+                        const data = JSON.parse(result.response.text().match(/\{.*\}/s)[0]);
+                        if (data.symbol) setSymbol(data.symbol.toUpperCase());
+                        if (data.side) setSide(data.side.toLowerCase());
+                        if (data.entry) setEntry(parseFloat(data.entry));
+                        if (data.sl) setSl(parseFloat(data.sl));
+                        if (data.tp1) setTp1(parseFloat(data.tp1));
+                        if (data.tp2) setTp2(parseFloat(data.tp2));
+                        if (data.tp3) setTp3(parseFloat(data.tp3));
+                    };
+                    reader.readAsDataURL(file);
+                } catch (err) { alert('Error con la IA. Revisa tu Key.'); } finally { setIsAnalyzing(false); }
+            };
+
+            const stats = (p) => {
+                const mark = prices[p.symbol] || p.entry;
+                const pnl = p.side === 'long' ? p.size * (mark - p.entry) : p.size * (p.entry - mark);
+                return { pnl, mark, roe: (pnl / p.initial_margin) * 100 };
+            };
+
+            const totalPnl = activeAccount.positions.reduce((a, b) => a + stats(b).pnl, 0);
+            const usedMargin = activeAccount.positions.reduce((a, b) => a + b.initial_margin, 0);
+
+            return (
+                <div className="max-w-md mx-auto p-4 space-y-6 pb-20">
+                    {/* Header Principal */}
+                    <header className="flex justify-between items-start">
+                        <h1 className="text-2xl font-black flex items-center gap-2">
+                            <Icon name="activity" className="text-blue-500" /> Simulador Pro
+                        </h1>
+                        <div className="flex flex-col items-end gap-2">
+                            <button 
+                                onClick={() => { if(confirm('¿Reiniciar todo?')) { localStorage.clear(); window.location.reload(); } }} 
+                                className="text-[9px] text-neutral-600 uppercase font-black border border-neutral-800 px-3 py-1 rounded-lg hover:text-red-500 transition-colors"
+                            >
+                                Reset App
+                            </button>
+                            <button 
+                                onClick={() => setShowSettings(!showSettings)} 
+                                className={`flex items-center gap-2 px-3 py-1.5 rounded-lg border transition-all ${showSettings ? 'bg-blue-600 border-blue-600 text-white' : 'border-neutral-800 text-neutral-500 hover:text-blue-500'}`}
+                            >
+                                <Icon name="settings" size={14}/>
+                                <span className="text-[10px] uppercase font-black">IA Config</span>
+                            </button>
+                        </div>
+                    </header>
+
+                    {/* Panel de Configuración IA */}
+                    {showSettings && (
+                        <div className="bg-neutral-900 p-5 rounded-2xl border border-blue-500/30 space-y-3 shadow-2xl animate-in fade-in slide-in-from-top-2 duration-200">
+                            <div className="flex items-center gap-2 text-blue-400">
+                                <Icon name="brain-circuit" size={16}/>
+                                <span className="text-[10px] uppercase font-black tracking-widest">Configuración Gemini IA</span>
+                            </div>
+                            <p className="text-[10px] text-neutral-500 leading-tight">Necesitas una API Key para que la IA pueda analizar tus capturas de pantalla.</p>
+                            <input 
+                                type="password" 
+                                value={geminiKey} 
+                                onChange={e => setGeminiKey(e.target.value)} 
+                                placeholder="Pega tu API Key aquí..." 
+                                className="w-full bg-black border border-neutral-800 rounded-xl p-3 text-xs outline-none focus:border-blue-500 font-mono" 
+                            />
+                            <div className="flex justify-between items-center">
+                                <a href="https://aistudio.google.com/app/apikey" target="_blank" className="text-[10px] text-blue-500 underline font-bold">Obtener clave gratis</a>
+                                <button onClick={() => setShowSettings(false)} className="text-[10px] bg-neutral-800 px-3 py-1 rounded-lg font-bold">Cerrar</button>
+                            </div>
+                        </div>
+                    )}
+
+                    {/* Selector de Cuentas */}
+                    <div className="flex bg-neutral-900 rounded-xl p-1 border border-neutral-800">
+                        {accounts.map(acc => (
+                            <button key={acc.id} onClick={() => setActiveId(acc.id)} className={`flex-1 py-2 text-[10px] uppercase font-black transition-all rounded-lg ${activeId === acc.id ? 'bg-blue-600 text-white shadow-lg shadow-blue-600/20' : 'text-neutral-500 hover:text-neutral-300'}`}>{acc.name}</button>
+                        ))}
+                    </div>
+
+                    {/* Tarjeta de Balance */}
+                    <div className="bg-neutral-900 p-6 rounded-3xl border border-neutral-800 shadow-2xl relative overflow-hidden">
+                        <div className="flex justify-between items-center mb-4">
+                            <div className="flex flex-col">
+                                <span className="text-[10px] uppercase font-black text-neutral-500 tracking-widest">Balance Actual</span>
+                                <span className="text-xs font-bold text-blue-500 uppercase">{activeAccount.name}</span>
+                            </div>
+                            <button onClick={() => { setIsEditing(true); setEditVal(activeAccount.balance); }} className="text-blue-500 text-[10px] font-black uppercase border border-blue-500/30 px-3 py-1.5 rounded-xl bg-blue-500/5 hover:bg-blue-500/10 transition-all">
+                                Editar Capital
+                            </button>
+                        </div>
+
+                        {isEditing ? (
+                            <div className="flex gap-2">
+                                <input type="number" value={editVal} onChange={e=>setEditVal(e.target.value)} className="bg-black border border-blue-500 rounded-xl p-3 w-full font-mono text-xl outline-none" />
+                                <button onClick={()=>{ setAccounts(prev => prev.map(acc => acc.id === activeId ? { ...acc, balance: parseFloat(editVal) } : acc)); setIsEditing(false); }} className="bg-blue-600 px-6 rounded-xl font-bold">OK</button>
+                            </div>
+                        ) : (
+                            <div className="text-5xl font-mono font-bold tracking-tighter">${activeAccount.balance.toLocaleString(undefined, {minimumFractionDigits:2})}</div>
+                        )}
+                        <div className="grid grid-cols-2 gap-4 mt-6 pt-4 border-t border-neutral-800">
+                            <div><div className="text-[10px] text-neutral-500 uppercase font-bold">Disponible</div><div className="font-mono text-sm font-bold">${(activeAccount.balance - usedMargin).toFixed(2)}</div></div>
+                            <div><div className="text-[10px] text-blue-500 uppercase font-bold">Equity</div><div className="font-mono text-sm font-bold text-blue-400">${(activeAccount.balance + totalPnl).toFixed(2)}</div></div>
+                        </div>
+                    </div>
+
+                    {/* Posiciones */}
+                    <div className="bg-neutral-900 rounded-2xl overflow-hidden border border-neutral-800">
+                        <div className="p-4 border-b border-neutral-800 flex justify-between items-center bg-neutral-950/30">
+                            <h2 className="text-xs font-black uppercase tracking-widest text-neutral-400">Posiciones Abiertas</h2>
+                            <span className={`text-xs font-mono font-bold ${totalPnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>PnL: ${totalPnl.toFixed(2)}</span>
+                        </div>
+                        <div className="divide-y divide-neutral-800">
+                            {activeAccount.positions.length === 0 ? <div className="p-8 text-center text-xs text-neutral-600 italic">Sin posiciones abiertas</div> : activeAccount.positions.map(p => {
+                                const { pnl, mark, roe } = stats(p);
+                                const isProfit = pnl >= 0;
+                                return (
+                                    <div key={p.id} className="p-4 space-y-4 hover:bg-white/5 transition-colors">
+                                        <div className="flex justify-between items-start">
+                                            <div className="space-y-1">
+                                                <div className="font-black text-sm flex items-center gap-2">{p.symbol} <span className="text-[9px] bg-neutral-800 text-neutral-400 px-1.5 py-0.5 rounded font-mono">{p.leverage}x</span></div>
+                                                <div className="text-[10px] text-neutral-500 font-mono">Entrada: {p.entry.toFixed(2)}</div>
+                                            </div>
+                                            <div className="text-right space-y-1">
+                                                <div className={`font-mono text-sm font-bold ${isProfit ? 'text-green-400' : 'text-red-400'}`}>{isProfit ? '+' : ''}${pnl.toFixed(2)}</div>
+                                                <div className={`text-[10px] font-mono font-bold ${isProfit ? 'text-green-500/80' : 'text-red-500/80'}`}>{roe.toFixed(1)}%</div>
+                                            </div>
+                                        </div>
+                                        <div className="grid grid-cols-4 gap-2">
+                                            <div className={`p-1.5 rounded-lg border text-center ${Math.abs(mark - p.sl) / p.sl < 0.01 ? 'bg-red-500/20 border-red-500' : 'bg-neutral-950 border-neutral-800'}`}><div className="text-[8px] uppercase font-bold text-red-500">SL</div><div className="text-[9px] font-mono text-neutral-300">{p.sl.toFixed(2)}</div></div>
+                                            <div className={`p-1.5 rounded-lg border text-center ${p.tp1_hit ? 'bg-green-500/20 border-green-500' : 'bg-neutral-950 border-neutral-800'}`}><div className="text-[8px] uppercase font-bold text-green-500">TP1</div><div className="text-[9px] font-mono text-neutral-300">{p.tp1.toFixed(2)}</div></div>
+                                            <div className={`p-1.5 rounded-lg border text-center ${p.tp2_hit ? 'bg-green-500/20 border-green-500' : 'bg-neutral-950 border-neutral-800'}`}><div className="text-[8px] uppercase font-bold text-green-500">TP2</div><div className="text-[9px] font-mono text-neutral-300">{p.tp2.toFixed(2)}</div></div>
+                                            <div className="p-1.5 rounded-lg border border-neutral-800 bg-neutral-950 text-center"><div className="text-[8px] uppercase font-bold text-green-500">TP3</div><div className="text-[9px] font-mono text-neutral-300">{p.tp3.toFixed(2)}</div></div>
+                                        </div>
+                                        <div className="flex justify-end">
+                                            <button onClick={() => {
+                                                const final = pnl - (p.size * mark * TAKER_FEE);
+                                                setAccounts(prev => prev.map(acc => acc.id === activeId ? { ...acc, balance: acc.balance + p.initial_margin + final, history: [{...p, pnl: final, closed_at: new Date()}, ...acc.history], positions: acc.positions.filter(x => x.id !== p.id) } : acc));
+                                            }} className="text-[9px] bg-red-500/10 text-red-500 px-4 py-1.5 rounded font-bold uppercase transition-all">Cerrar Posición</button>
+                                        </div>
+                                    </div>
+                                );
+                            })}
+                        </div>
+                    </div>
+
+                    {/* Formulario Nueva Señal */}
+                    <form onSubmit={handleOpen} className="bg-neutral-900 p-6 rounded-2xl border border-neutral-800 space-y-4 shadow-xl">
+                        <div className="flex justify-between items-center">
+                            <h2 className="text-xs font-black uppercase tracking-widest text-neutral-400">Nueva Señal</h2>
+                            <label className={`flex items-center gap-2 px-3 py-2 rounded-xl border border-blue-500/30 text-blue-400 text-[10px] font-black uppercase cursor-pointer hover:bg-blue-500/10 transition-all ${isAnalyzing ? 'opacity-50 animate-pulse' : ''}`}>
+                                <Icon name="camera" size={14}/> {isAnalyzing ? 'Analizando...' : 'Cargar Foto'}
+                                <input type="file" accept="image/*" onChange={handleImageUpload} className="hidden" disabled={isAnalyzing}/>
+                            </label>
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                            <div className="space-y-1"><label className="text-[9px] text-neutral-500 uppercase font-bold ml-1">Símbolo</label><input type="text" value={symbol} onChange={e=>setSymbol(e.target.value.toUpperCase())} className="w-full bg-black border border-neutral-800 rounded-lg p-2.5 text-xs uppercase font-bold outline-none" /></div>
+                            <div className="space-y-1"><label className="text-[9px] text-neutral-500 uppercase font-bold ml-1">Lado</label><select value={side} onChange={e=>setSide(e.target.value)} className="w-full bg-black border border-neutral-800 rounded-lg p-2.5 text-xs font-bold outline-none"><option value="long">Long</option><option value="short">Short</option></select></div>
+                        </div>
+                        <div className="grid grid-cols-2 gap-3">
+                            <div className="space-y-1"><label className="text-[9px] text-neutral-500 uppercase font-bold ml-1">Entrada</label><input type="number" step="any" value={entry || ''} onChange={e=>setEntry(parseFloat(e.target.value))} className="w-full bg-black border border-neutral-800 rounded-lg p-2.5 text-xs font-mono" required /></div>
+                            <div className="space-y-1"><label className="text-[9px] text-neutral-500 uppercase font-bold ml-1">Stop Loss</label><input type="number" step="any" value={sl || ''} onChange={e=>setSl(parseFloat(e.target.value))} className="w-full bg-black border border-neutral-800 rounded-lg p-2.5 text-xs font-mono" required /></div>
+                        </div>
+                        <div className="grid grid-cols-3 gap-2">
+                            {[1, 2, 3].map(i => (
+                                <div key={i} className="space-y-1"><label className="text-[9px] text-neutral-500 uppercase font-bold ml-1">TP {i}</label><input type="number" step="any" value={i===1 ? tp1 : i===2 ? tp2 : tp3} onChange={e=> { const val = parseFloat(e.target.value); if(i===1) setTp1(val); if(i===2) setTp2(val); if(i===3) setTp3(val); }} className="w-full bg-black border border-neutral-800 rounded-lg p-2 text-[10px] font-mono" required /></div>
+                            ))}
+                        </div>
+                        <div className="space-y-1"><label className="text-[9px] text-neutral-500 uppercase font-bold ml-1">Leverage</label><input type="number" value={leverage} onChange={e=>setLeverage(parseInt(e.target.value))} className="w-full bg-black border border-neutral-800 rounded-lg p-2.5 text-xs font-mono" /></div>
+                        <div className="space-y-3 pt-2">
+                            <div className="flex justify-between text-[10px] font-black uppercase text-neutral-400 tracking-widest"><span>Tamaño</span><span className="text-blue-400">{percent}%</span></div>
+                            <input type="range" min="1" max="100" value={percent} onChange={e=>setPercent(parseInt(e.target.value))} className="w-full h-2 bg-neutral-800 rounded-lg appearance-none cursor-pointer" />
+                        </div>
+                        <div className="bg-black p-4 rounded-2xl border border-blue-500/20 space-y-2">
+                            <div className="flex justify-between text-[10px] uppercase font-black text-neutral-500 tracking-tighter"><span>Coste</span><span>Size ({symbol.replace('USDT','')})</span></div>
+                            <div className="flex justify-between font-mono text-sm font-bold"><span>${(activeAccount.balance * (percent/100)).toFixed(2)}</span><span className="text-blue-400">{entry > 0 ? (activeAccount.balance * (percent/100) * leverage / entry).toFixed(4) : '0.0000'}</span></div>
+                        </div>
+                        <button type="submit" className="w-full bg-blue-600 hover:bg-blue-500 py-4 rounded-2xl font-black uppercase tracking-widest text-sm transition-all shadow-lg active:scale-95">Abrir Posición</button>
+                    </form>
+
+                    {/* Historial */}
+                    <div className="bg-neutral-900 rounded-2xl overflow-hidden border border-neutral-800">
+                        <div className="p-4 border-b border-neutral-800 flex justify-between items-center bg-neutral-950/30">
+                            <h2 className="text-xs font-black uppercase tracking-widest text-neutral-400">Historial</h2>
+                            <button onClick={() => setShowHistory(!showHistory)} className="text-xs text-blue-400 uppercase font-bold">{showHistory ? 'Ocultar' : 'Ver'}</button>
+                        </div>
+                        {showHistory && (
+                            <div className="max-h-60 overflow-y-auto divide-y divide-neutral-800">
+                                {activeAccount.history.length === 0 ? <div className="p-8 text-center text-xs text-neutral-600 italic">Sin historial</div> : activeAccount.history.map(h => (
+                                    <div key={h.id} className="p-4 flex justify-between items-center"><div className="space-y-1"><div className="font-bold text-sm">{h.symbol}</div><div className="text-[9px] text-neutral-500">{new Date(h.closed_at).toLocaleDateString()}</div></div><div className={`font-mono text-sm font-bold ${h.pnl >= 0 ? 'text-green-400' : 'text-red-400'}`}>{h.pnl >= 0 ? '+' : ''}${h.pnl.toFixed(2)}</div></div>
+                                ))}
+                            </div>
+                        )}
+                    </div>
+                </div>
+            );
+        }
+        ReactDOM.createRoot(document.getElementById('root')).render(<App />);
+    </script>
+</body>
+</html>
